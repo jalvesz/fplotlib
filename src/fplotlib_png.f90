@@ -48,6 +48,55 @@ module fplotlib_png
         0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, &
         9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
 
+    ! Precomputed IEEE 802.3 CRC-32 lookup table (polynomial 0xEDB88320).
+    ! Kept as a compile-time parameter so there is no bit-by-bit CRC loop
+    ! at runtime (avoids a GCC 16.1.0 -foptimize-crc miscompile and speeds
+    ! up PNG chunk checksumming).
+    integer, parameter :: CRC32_TABLE(0:255) = [ &
+                  0,  1996959894,  -301047508, -1727442502,   124634137,  1886057615, &
+         -379345611, -1637575261,   249268274,  2044508324,  -522852066, -1747789432, &
+          162941995,  2125561021,  -407360249, -1866523247,   498536548,  1789927666, &
+         -205950648, -2067906082,   450548861,  1843258603,  -187386543, -2083289657, &
+          325883990,  1684777152,   -43845254, -1973040660,   335633487,  1661365465, &
+          -99664541, -1928851979,   997073096,  1281953886,  -715111964, -1570279054, &
+         1006888145,  1258607687,  -770865667, -1526024853,   901097722,  1119000684, &
+         -608450090, -1396901568,   853044451,  1172266101,  -589951537, -1412350631, &
+          651767980,  1373503546,  -925412992, -1076862698,   565507253,  1454621731, &
+         -809855591, -1195530993,   671266974,  1594198024,  -972236366, -1324619484, &
+          795835527,  1483230225, -1050600021, -1234817731,  1994146192,    31158534, &
+        -1731059524,  -271249366,  1907459465,   112637215, -1614814043,  -390540237, &
+         2013776290,   251722036, -1777751922,  -519137256,  2137656763,   141376813, &
+        -1855689577,  -429695999,  1802195444,   476864866, -2056965928,  -228458418, &
+         1812370925,   453092731, -2113342271,  -183516073,  1706088902,   314042704, &
+        -1950435094,   -54949764,  1658658271,   366619977, -1932296973,   -69972891, &
+         1303535960,   984961486, -1547960204,  -725929758,  1256170817,  1037604311, &
+        -1529756563,  -740887301,  1131014506,   879679996, -1385723834,  -631195440, &
+         1141124467,   855842277, -1442165665,  -586318647,  1342533948,   654459306, &
+        -1106571248,  -921952122,  1466479909,   544179635, -1184443383,  -832445281, &
+         1591671054,   702138776, -1328506846,  -942167884,  1504918807,   783551873, &
+        -1212326853, -1061524307,  -306674912, -1698712650,    62317068,  1957810842, &
+         -355121351, -1647151185,    81470997,  1943803523,  -480048366, -1805370492, &
+          225274430,  2053790376,  -468791541, -1828061283,   167816743,  2097651377, &
+         -267414716, -2029476910,   503444072,  1762050814,  -144550051, -2140837941, &
+          426522225,  1852507879,   -19653770, -1982649376,   282753626,  1742555852, &
+         -105259153, -1900089351,   397917763,  1622183637,  -690576408, -1580100738, &
+          953729732,  1340076626,  -776247311, -1497606297,  1068828381,  1219638859, &
+         -670225446, -1358292148,   906185462,  1090812512,  -547295293, -1469587627, &
+          829329135,  1181335161,  -882789492, -1134132454,   628085408,  1382605366, &
+         -871598187, -1156888829,   570562233,  1426400815,  -977650754, -1296233688, &
+          733239954,  1555261956, -1026031705, -1244606671,   752459403,  1541320221, &
+        -1687895376,  -328994266,  1969922972,    40735498, -1677130071,  -351390145, &
+         1913087877,    83908371, -1782625662,  -491226604,  2075208622,   213261112, &
+        -1831694693,  -438977011,  2094854071,   198958881, -2032938284,  -237706686, &
+         1759359992,   534414190, -2118248755,  -155638181,  1873836001,   414664567, &
+        -2012718362,   -15766928,  1711684554,   285281116, -1889165569,  -127750551, &
+         1634467795,   376229701, -1609899400,  -686959890,  1308918612,   956543938, &
+        -1486412191,  -799009033,  1231636301,  1047427035, -1362007478,  -640263460, &
+         1088359270,   936918000, -1447252397,  -558129467,  1202900863,   817233897, &
+        -1111625188,  -893730166,  1404277552,   615818150, -1160759803,  -841546093, &
+         1423857449,   601450431, -1285129682, -1000256840,  1567103746,   711928724, &
+        -1274298825, -1022587231,  1510334235,   755167117]
+
     ! A growable byte buffer with a bit-level cursor, since deflate codes are
     ! not byte aligned but PNG chunks are.
     type :: bitbuf_t
@@ -83,16 +132,13 @@ contains
     subroutine put_bits(buf, code, nb)
         type(bitbuf_t), intent(inout) :: buf
         integer, intent(in) :: code, nb
-        integer :: i
 
-        do i = 0, nb - 1
-            if (btest(code, i)) buf%acc = ibset(buf%acc, buf%nbits)
-            buf%nbits = buf%nbits + 1
-            if (buf%nbits == 8) then
-                call push(buf, buf%acc)
-                buf%acc = 0
-                buf%nbits = 0
-            end if
+        buf%acc = ior(buf%acc, ishft(code, buf%nbits))
+        buf%nbits = buf%nbits + nb
+        do while (buf%nbits >= 8)
+            call push(buf, buf%acc)
+            buf%acc = ishft(buf%acc, -8)
+            buf%nbits = buf%nbits - 8
         end do
     end subroutine put_bits
 
@@ -101,11 +147,13 @@ contains
     subroutine put_code(buf, code, nb)
         type(bitbuf_t), intent(inout) :: buf
         integer, intent(in) :: code, nb
-        integer :: i
+        integer :: i, r
 
-        do i = nb - 1, 0, -1
-            call put_bits(buf, merge(1, 0, btest(code, i)), 1)
+        r = 0
+        do i = 0, nb - 1
+            if (btest(code, nb - 1 - i)) r = ibset(r, i)
         end do
+        call put_bits(buf, r, nb)
     end subroutine put_code
 
     subroutine flush_bits(buf)
@@ -255,30 +303,32 @@ contains
 
     function crc32(buf, n) result(c)
         integer, intent(in) :: buf(:), n
-        integer :: c, i, k, tmp
+        integer :: c, i
 
         c = -1
         do i = 1, n
-            c = ieor(c, buf(i))
-            do k = 1, 8
-                tmp = iand(c, 1)
-                c = ishft(c, -1)
-                c = iand(c, 2147483647)   ! keep the shift logical
-                if (tmp /= 0) c = ieor(c, -306674912)
-            end do
+            c = ieor(iand(ishft(c, -8), 16777215), &
+                     CRC32_TABLE(iand(ieor(c, buf(i)), 255)))
         end do
         c = not(c)
     end function crc32
 
     function adler32(buf, n) result(a)
         integer, intent(in) :: buf(:), n
-        integer :: a, s1, s2, i
+        integer :: a, s1, s2, i, iend
 
         s1 = 1
         s2 = 0
-        do i = 1, n
-            s1 = mod(s1 + buf(i), 65521)
-            s2 = mod(s2 + s1, 65521)
+        i = 1
+        do while (i <= n)
+            iend = min(n, i + 2047)
+            do while (i <= iend)
+                s1 = s1 + buf(i)
+                s2 = s2 + s1
+                i = i + 1
+            end do
+            s1 = mod(s1, 65521)
+            s2 = mod(s2, 65521)
         end do
         ! s2 reaches past 32767, so the sum is formed in 64 bits and given
         ! the same 32 bits a wrapping multiply would, without the overflow.
@@ -444,24 +494,64 @@ contains
             bscore = huge(0)
             do f = 0, 4
                 score = 0
-                do i = 1, stride
-                    a_ = 0
-                    if (i > bpp) a_ = cur(i - bpp)
-                    b_ = up(i)
-                    c_ = 0
-                    if (i > bpp) c_ = up(i - bpp)
-                    select case (f)
-                    case (0); v = cur(i)
-                    case (1); v = cur(i) - a_
-                    case (2); v = cur(i) - b_
-                    case (3); v = cur(i) - (a_ + b_)/2
-                    case default; v = cur(i) - paeth(a_, b_, c_)
-                    end select
-                    v = iand(v, 255)
-                    try(i) = v
-                    if (v > 127) v = v - 256
-                    score = score + abs(v)
-                end do
+                select case (f)
+                case (0)
+                    do i = 1, stride
+                        v = cur(i)
+                        try(i) = v
+                        if (v > 127) v = v - 256
+                        score = score + abs(v)
+                    end do
+                case (1)
+                    do i = 1, min(bpp, stride)
+                        v = cur(i)
+                        try(i) = v
+                        if (v > 127) v = v - 256
+                        score = score + abs(v)
+                    end do
+                    do i = bpp + 1, stride
+                        v = iand(cur(i) - cur(i - bpp), 255)
+                        try(i) = v
+                        if (v > 127) v = v - 256
+                        score = score + abs(v)
+                    end do
+                case (2)
+                    do i = 1, stride
+                        v = iand(cur(i) - up(i), 255)
+                        try(i) = v
+                        if (v > 127) v = v - 256
+                        score = score + abs(v)
+                    end do
+                case (3)
+                    do i = 1, min(bpp, stride)
+                        v = iand(cur(i) - up(i)/2, 255)
+                        try(i) = v
+                        if (v > 127) v = v - 256
+                        score = score + abs(v)
+                    end do
+                    do i = bpp + 1, stride
+                        v = iand(cur(i) - (cur(i - bpp) + up(i))/2, 255)
+                        try(i) = v
+                        if (v > 127) v = v - 256
+                        score = score + abs(v)
+                    end do
+                case default
+                    do i = 1, min(bpp, stride)
+                        v = iand(cur(i) - paeth(0, up(i), 0), 255)
+                        try(i) = v
+                        if (v > 127) v = v - 256
+                        score = score + abs(v)
+                    end do
+                    do i = bpp + 1, stride
+                        a_ = cur(i - bpp)
+                        b_ = up(i)
+                        c_ = up(i - bpp)
+                        v = iand(cur(i) - paeth(a_, b_, c_), 255)
+                        try(i) = v
+                        if (v > 127) v = v - 256
+                        score = score + abs(v)
+                    end do
+                end select
                 if (score < bscore) then
                     bscore = score
                     bf = f

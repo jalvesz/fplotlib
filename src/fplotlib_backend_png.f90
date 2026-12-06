@@ -22,7 +22,7 @@ module fplotlib_backend_png
     use fplotlib_render
     use fplotlib_raster
     use fplotlib_png, only: png_encode
-    use fplotlib_glyphs, only: glyph_outline, NGLYPH
+    use fplotlib_glyphs, only: glyph_outline, glyph_count, glyph_generation
     implicit none
     private
 
@@ -59,6 +59,7 @@ module fplotlib_backend_png
         integer :: pw = 0, ph = 0
         character(len=:), allocatable :: rgb
         type(cached_outline_t), allocatable :: glyph_cache(:)
+        integer :: font_gen = -1
     contains
         procedure :: open_canvas_impl => png_open_canvas
         procedure :: close_canvas_impl => png_close_canvas
@@ -336,6 +337,14 @@ contains
         x0 = tx(self, x); y0 = ty(self, y)
         x1 = tx(self, x + w); y1 = ty(self, y + h)
 
+        if (r <= 0.0_dp .and. paint%filled .and. .not. paint%stroked .and. &
+            self%cv%identity_transform .and. self%cv%n_clip == 0 .and. &
+            max(abs(x0), abs(x1), abs(y0), abs(y1)) < 1.0e9_dp) then
+            call fill_rect(self%cv, x0, y0, x1, y1, paint%fill_rgb, &
+                           paint%fill_alpha, shifted_clip(self, paint%clip))
+            return
+        end if
+
         call pb_reset(self%pb)
         if (r <= 0.0_dp) then
             call pb_move(self%pb, x0, y0)
@@ -453,12 +462,16 @@ contains
         pp%filled = .true.
         pp%clip = shifted_clip(self, paint%clip)
 
-        if (.not. allocated(self%glyph_cache)) allocate (self%glyph_cache(NGLYPH))
+        if (.not. allocated(self%glyph_cache) .or. self%font_gen /= glyph_generation()) then
+            if (allocated(self%glyph_cache)) deallocate (self%glyph_cache)
+            allocate (self%glyph_cache(glyph_count()))
+            self%font_gen = glyph_generation()
+        end if
 
         call pb_reset(self%pb)
         do i = 1, run%n
             gid = run%gid(i)
-            if (gid < 1 .or. gid > NGLYPH) cycle
+            if (gid < 1 .or. gid > size(self%glyph_cache)) cycle
             if (.not. self%glyph_cache(gid)%valid) then
                 call glyph_outline(gid, self%glyph_cache(gid)%gv, self%glyph_cache(gid)%nv, &
                                    self%glyph_cache(gid)%px, self%glyph_cache(gid)%py, &

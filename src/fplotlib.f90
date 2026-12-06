@@ -21,6 +21,8 @@ module fplotlib
     use fplotlib_state, axes_state_t => axes_t, fig_state_t => figure_t
     use fplotlib_artist, axes_state_t_a => axes_t, fig_state_t_a => figure_t
     use fplotlib_draw, axes_state_t_d => axes_t, fig_state_t_d => figure_t
+    use fplotlib_glyphs, only: glyphs_load_face, glyphs_reset_fonts, &
+                               FACE_REGULAR, FACE_BOLD, FACE_ITALIC, FACE_MATH
     use fplotlib_status, only: status_t, contract_error, set_status, STATUS_OK, ERROR_IO, ERROR_SIZE, MESSAGE_LEN
     use fplotlib_io, only: file_ext, write_bytes, read_bytes, dir_name
     use, intrinsic :: iso_fortran_env, only: error_unit
@@ -58,6 +60,9 @@ module fplotlib
     public :: add_rectangle, add_circle, add_ellipse, add_polygon
     public :: add_arrow, add_path
     public :: polar, set_polar
+    public :: set_rlim, set_rorigin
+    public :: set_theta_offset, set_theta_direction, set_thetalimits
+    public :: set_thetagrids
     public :: quiver, quiverkey
     public :: axhspan, axvspan, hlines, vlines, bar_label
     public :: step, stem, pie, boxplot, violinplot
@@ -86,6 +91,7 @@ module fplotlib
     public :: close, gcf
     public :: axes, axes_t, figure_t, subplots, sca
     public :: style_use, rc
+    public :: load_font, reset_fonts
     public :: typeset, typeset_file, frame_t, md_figure_t, capture_figure, named_figure
     public :: report_t, document_asset_t, new_report, markdown, include_figure, &
               include_table, save, render_report
@@ -123,6 +129,12 @@ module fplotlib
         procedure :: quiver => ax_quiver
         procedure :: quiverkey => ax_quiverkey
         procedure :: set_polar => ax_set_polar
+        procedure :: set_rlim => ax_set_rlim
+        procedure :: set_rorigin => ax_set_rorigin
+        procedure :: set_theta_offset => ax_set_theta_offset
+        procedure :: set_theta_direction => ax_set_theta_direction
+        procedure :: set_thetalimits => ax_set_thetalimits
+        procedure :: set_thetagrids => ax_set_thetagrids
         procedure :: add_rectangle => ax_add_rectangle
         procedure :: add_circle => ax_add_circle
         procedure :: add_ellipse => ax_add_ellipse
@@ -171,8 +183,10 @@ module fplotlib
         procedure :: axis => ax_axis
         procedure :: set_zorder => ax_set_zorder
         procedure :: axes3d => ax_axes3d
-        procedure :: boxplot => ax_boxplot
-        procedure :: violinplot => ax_violinplot
+        procedure, private :: ax_boxplot, ax_boxplot_many
+        generic :: boxplot => ax_boxplot, ax_boxplot_many
+        procedure, private :: ax_violinplot, ax_violinplot_many
+        generic :: violinplot => ax_violinplot, ax_violinplot_many
         procedure :: broken_barh => ax_broken_barh
         procedure :: eventplot => ax_eventplot
         procedure :: hexbin => ax_hexbin
@@ -598,6 +612,62 @@ contains
         end if
         if (present(color_cycle)) call set_cycle(color_cycle)
     end subroutine rc
+
+    ! Load an external TrueType (.ttf) or OpenType (.otf) font file at run time.
+    ! face defaults to "regular" and accepts "regular" ("normal"), "bold",
+    ! "italic", "math", "text" (regular+bold+italic), or "all" (all four faces).
+    subroutine load_font(path, face, status)
+        character(len=*), intent(in) :: path
+        character(len=*), intent(in), optional :: face
+        type(status_t), intent(out), optional :: status
+        character(len=:), allocatable :: fkey
+        integer :: targets(4), nt
+        type(status_t) :: local
+
+        if (present(face)) then
+            fkey = lower(trim(face))
+        else
+            fkey = "regular"
+        end if
+
+        select case (fkey)
+        case ("regular", "normal")
+            nt = 1
+            targets(1) = FACE_REGULAR
+        case ("bold")
+            nt = 1
+            targets(1) = FACE_BOLD
+        case ("italic")
+            nt = 1
+            targets(1) = FACE_ITALIC
+        case ("math")
+            nt = 1
+            targets(1) = FACE_MATH
+        case ("text")
+            nt = 3
+            targets(1:3) = [FACE_REGULAR, FACE_BOLD, FACE_ITALIC]
+        case ("all")
+            nt = 4
+            targets(1:4) = [FACE_REGULAR, FACE_BOLD, FACE_ITALIC, FACE_MATH]
+        case default
+            call contract_error("load_font: unknown face '"//trim(fkey)// &
+                                "' (expected regular, bold, italic, math, text, or all)")
+            return
+        end select
+
+        call glyphs_load_face(path, targets, nt, local)
+        if (.not. local%ok()) then
+            call fail_run("load_font", local%code, trim(local%message), status)
+            return
+        end if
+        if (present(status)) status = status_t()
+    end subroutine load_font
+
+    ! Restore the built-in embedded fonts (Lato + Lete Sans Math) and release
+    ! all externally loaded font data.
+    subroutine reset_fonts()
+        call glyphs_reset_fonts()
+    end subroutine reset_fonts
 
     ! A second axes over the current one, sharing its x axis and putting its
     ! own y axis on the right. It becomes the current axes.
@@ -1121,12 +1191,28 @@ contains
         lhs%fig = rhs%fig
     end subroutine axes_t_from_axes
 
-    function new_figure_t(figsize, dpi, num) result(fig)
+    subroutine apply_figure_extras(p_suptitle, p_tight_layout, p_constrained_layout)
+        character(len=*), intent(in), optional :: p_suptitle
+        logical, intent(in), optional :: p_tight_layout, p_constrained_layout
+
+        if (present(p_suptitle)) call suptitle(p_suptitle)
+        if (present(p_tight_layout)) then
+            if (p_tight_layout) call tight_layout()
+        end if
+        if (present(p_constrained_layout)) &
+            call constrained_layout(on=p_constrained_layout)
+    end subroutine apply_figure_extras
+
+    function new_figure_t(figsize, dpi, num, suptitle, tight_layout, &
+                          constrained_layout) result(fig)
         real(dp), intent(in), optional :: figsize(2), dpi
         integer, intent(in), optional :: num
+        character(len=*), intent(in), optional :: suptitle
+        logical, intent(in), optional :: tight_layout, constrained_layout
         type(figure_t) :: fig
 
         call figure(figsize=figsize, dpi=dpi, num=num)
+        call apply_figure_extras(suptitle, tight_layout, constrained_layout)
         fig%num = gcf()
     end function new_figure_t
 
@@ -1191,21 +1277,30 @@ contains
         ax_out%fig = self%num
     end function fig_add_subplot
 
-    subroutine fig_subplots_one(self, ax)
+    subroutine fig_subplots_one(self, ax, title, xlabel, ylabel, xlim, ylim, grid, &
+                                suptitle, tight_layout, constrained_layout)
         class(figure_t), intent(inout) :: self
         type(axes_t), intent(out) :: ax
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, suptitle
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
+        logical, intent(in), optional :: grid, tight_layout, constrained_layout
 
         call fig_select(self)
         call make_grid_current(1, 1)
+        call apply_axes_kwargs(title, xlabel, ylabel, xlim, ylim, grid)
+        call apply_figure_extras(suptitle, tight_layout, constrained_layout)
         ax%idx = 1
         ax%fig = self%num
     end subroutine fig_subplots_one
 
-    subroutine fig_subplots_row(self, nrows, ncols, axs, sharex, sharey)
+    subroutine fig_subplots_row(self, nrows, ncols, axs, sharex, sharey, &
+                                suptitle, tight_layout, constrained_layout)
         class(figure_t), intent(inout) :: self
         integer, intent(in) :: nrows, ncols
         type(axes_t), allocatable, intent(out) :: axs(:)
         logical, intent(in), optional :: sharex, sharey
+        character(len=*), intent(in), optional :: suptitle
+        logical, intent(in), optional :: tight_layout, constrained_layout
         integer :: i
 
         call check_count_arg("subplots", "nrows", nrows)
@@ -1213,6 +1308,7 @@ contains
 
         call fig_select(self)
         call make_grid_current(nrows, ncols, sharex, sharey)
+        call apply_figure_extras(suptitle, tight_layout, constrained_layout)
         allocate (axs(nrows*ncols))
         do i = 1, nrows*ncols
             axs(i)%idx = i
@@ -1220,11 +1316,14 @@ contains
         end do
     end subroutine fig_subplots_row
 
-    subroutine fig_subplots_grid(self, nrows, ncols, axs, sharex, sharey)
+    subroutine fig_subplots_grid(self, nrows, ncols, axs, sharex, sharey, &
+                                 suptitle, tight_layout, constrained_layout)
         class(figure_t), intent(inout) :: self
         integer, intent(in) :: nrows, ncols
         type(axes_t), allocatable, intent(out) :: axs(:, :)
         logical, intent(in), optional :: sharex, sharey
+        character(len=*), intent(in), optional :: suptitle
+        logical, intent(in), optional :: tight_layout, constrained_layout
         integer :: r, c
 
         call check_count_arg("subplots", "nrows", nrows)
@@ -1232,6 +1331,7 @@ contains
 
         call fig_select(self)
         call make_grid_current(nrows, ncols, sharex, sharey)
+        call apply_figure_extras(suptitle, tight_layout, constrained_layout)
         allocate (axs(nrows, ncols))
         do r = 1, nrows
             do c = 1, ncols
@@ -1426,71 +1526,97 @@ contains
     end subroutine ax_plot_cat
 
     subroutine ax_bar_cat(self, cats, height, width, color, label, alpha, &
-                          bottom, colors, edgecolor, linewidth)
+                          bottom, colors, edgecolor, linewidth, &
+                          title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         character(len=*), intent(in) :: cats(:)
         real(dp), intent(in) :: height(:)
         real(dp), intent(in), optional :: width, alpha, bottom(:), linewidth
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label, edgecolor
         character(len=*), intent(in), optional :: colors(:)
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_arg("bar", "width", width)
         call check_unit_arg("bar", "alpha", alpha)
         call check_size_arg("bar", "linewidth", linewidth)
+        call check_finite_args("bar", "xlim", xlim)
+        call check_finite_args("bar", "ylim", ylim)
 
         call ax_sca(self)
         call bar(cats, height, width, color, label, alpha, bottom, colors, &
-                 edgecolor, linewidth)
+                 edgecolor, linewidth, title=title, xlabel=xlabel, ylabel=ylabel, &
+                 xlim=xlim, ylim=ylim, grid=grid, legend=legend, &
+                 savefig=savefig, show=show)
     end subroutine ax_bar_cat
 
     subroutine ax_barh_cat(self, cats, width, height, color, label, alpha, &
-                           left, colors, edgecolor, linewidth)
+                           left, colors, edgecolor, linewidth, &
+                           title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         character(len=*), intent(in) :: cats(:)
         real(dp), intent(in) :: width(:)
         real(dp), intent(in), optional :: height, alpha, left(:), linewidth
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label, edgecolor
         character(len=*), intent(in), optional :: colors(:)
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_arg("barh", "height", height)
         call check_unit_arg("barh", "alpha", alpha)
         call check_size_arg("barh", "linewidth", linewidth)
+        call check_finite_args("barh", "xlim", xlim)
+        call check_finite_args("barh", "ylim", ylim)
 
         call ax_sca(self)
         call barh(cats, width, height, color, label, alpha, left, colors, &
-                  edgecolor, linewidth)
+                  edgecolor, linewidth, title=title, xlabel=xlabel, ylabel=ylabel, &
+                  xlim=xlim, ylim=ylim, grid=grid, legend=legend, &
+                  savefig=savefig, show=show)
     end subroutine ax_barh_cat
 
     subroutine ax_scatter(self, x, y, s, c, marker, label, alpha, sizes, cvals, &
-                          cmap, vmin, vmax)
+                          cmap, vmin, vmax, &
+                          title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: x(:), y(:)
         real(dp), intent(in), optional :: s, alpha, vmin, vmax
-        real(dp), intent(in), optional :: sizes(:), cvals(:)
+        real(dp), intent(in), optional :: sizes(:), cvals(:), xlim(2), ylim(2)
         character(len=*), intent(in), optional :: c, marker, label, cmap
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_size_arg("scatter", "s", s)
         call check_unit_arg("scatter", "alpha", alpha)
         call check_finite_arg("scatter", "vmin", vmin)
         call check_finite_arg("scatter", "vmax", vmax)
+        call check_finite_args("scatter", "xlim", xlim)
+        call check_finite_args("scatter", "ylim", ylim)
 
         call ax_sca(self)
-        call scatter(x, y, s, c, marker, label, alpha, sizes, cvals, cmap, vmin, vmax)
+        call scatter(x, y, s, c, marker, label, alpha, sizes, cvals, cmap, vmin, vmax, &
+                     title=title, xlabel=xlabel, ylabel=ylabel, xlim=xlim, ylim=ylim, &
+                     grid=grid, legend=legend, savefig=savefig, show=show)
     end subroutine ax_scatter
 
     subroutine ax_bar(self, x, height, width, color, label, alpha, bottom, &
                       colors, edgecolor, linewidth, hatch, yerr, align, &
-                      tick_label, ecolor, capsize)
+                      tick_label, ecolor, capsize, &
+                      title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: x(:), height(:)
         real(dp), intent(in), optional :: width, alpha, bottom(:), linewidth
-        real(dp), intent(in), optional :: yerr(:), capsize
+        real(dp), intent(in), optional :: yerr(:), capsize, xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label, edgecolor, hatch
         character(len=*), intent(in), optional :: colors(:), align, ecolor
         character(len=*), intent(in), optional :: tick_label(:)
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_arg("bar", "width", width)
@@ -1498,29 +1624,41 @@ contains
         call check_size_arg("bar", "linewidth", linewidth)
         call check_errors_arg("bar", "yerr", yerr)
         call check_size_arg("bar", "capsize", capsize)
+        call check_finite_args("bar", "xlim", xlim)
+        call check_finite_args("bar", "ylim", ylim)
 
         call ax_sca(self)
         call bar(x, height, width, color, label, alpha, bottom, colors, &
                  edgecolor, linewidth, hatch, yerr, align, tick_label, &
-                 ecolor, capsize)
+                 ecolor, capsize, title=title, xlabel=xlabel, ylabel=ylabel, &
+                 xlim=xlim, ylim=ylim, grid=grid, legend=legend, &
+                 savefig=savefig, show=show)
     end subroutine ax_bar
 
     subroutine ax_barh(self, y, width, height, color, label, alpha, left, &
-                       colors, edgecolor, linewidth)
+                       colors, edgecolor, linewidth, &
+                       title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: y(:), width(:)
         real(dp), intent(in), optional :: height, alpha, left(:), linewidth
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label, edgecolor
         character(len=*), intent(in), optional :: colors(:)
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_arg("barh", "height", height)
         call check_unit_arg("barh", "alpha", alpha)
         call check_size_arg("barh", "linewidth", linewidth)
+        call check_finite_args("barh", "xlim", xlim)
+        call check_finite_args("barh", "ylim", ylim)
 
         call ax_sca(self)
         call barh(y, width, height, color, label, alpha, left, colors, &
-                  edgecolor, linewidth)
+                  edgecolor, linewidth, title=title, xlabel=xlabel, ylabel=ylabel, &
+                  xlim=xlim, ylim=ylim, grid=grid, legend=legend, &
+                  savefig=savefig, show=show)
     end subroutine ax_barh
 
     subroutine ax_bar_label(self, fmt, padding, fontsize)
@@ -1538,57 +1676,77 @@ contains
 
     subroutine ax_hist(self, x, bins, color, label, alpha, bin_edges, &
                        density, cumulative, histtype, weights, stacked, &
-                       orientation, log, rwidth)
+                       orientation, log, rwidth, &
+                       title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: x(:)
         integer, intent(in), optional :: bins
         character(len=*), intent(in), optional :: color, label, histtype
         character(len=*), intent(in), optional :: orientation
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         real(dp), intent(in), optional :: alpha, bin_edges(:), weights(:), rwidth
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
         logical, intent(in), optional :: density, cumulative, stacked, log
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_count_arg("hist", "bins", bins)
         call check_unit_arg("hist", "alpha", alpha)
         call check_finite_args("hist", "bin_edges", bin_edges)
         call check_size_arg("hist", "rwidth", rwidth)
+        call check_finite_args("hist", "xlim", xlim)
+        call check_finite_args("hist", "ylim", ylim)
 
         call ax_sca(self)
         call hist(x, bins, color, label, alpha, bin_edges, density, &
                   cumulative, histtype, weights, stacked, orientation, &
-                  log, rwidth)
+                  log, rwidth, title=title, xlabel=xlabel, ylabel=ylabel, &
+                  xlim=xlim, ylim=ylim, grid=grid, legend=legend, &
+                  savefig=savefig, show=show)
     end subroutine ax_hist
 
-    subroutine ax_fill_between(self, x, y1, y2, color, label, alpha, where, &
-                               hatch, edgecolor)
+    subroutine ax_fill_between(self, x, y1, y2, color, label, alpha, mask, &
+                               hatch, edgecolor, &
+                               title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: x(:), y1(:)
-        real(dp), intent(in), optional :: y2(:)
+        real(dp), intent(in), optional :: y2(:), xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label, hatch, edgecolor
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         real(dp), intent(in), optional :: alpha
-        logical, intent(in), optional :: where(:)
+        logical, intent(in), optional :: mask(:), grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_args("fill_between", "xlim", xlim)
+        call check_finite_args("fill_between", "ylim", ylim)
         call check_unit_arg("fill_between", "alpha", alpha)
 
         call ax_sca(self)
-        call fill_between(x, y1, y2, color, label, alpha, where, hatch, edgecolor)
+        call fill_between(x, y1, y2, color, label, alpha, mask, hatch, edgecolor, &
+                          title=title, xlabel=xlabel, ylabel=ylabel, xlim=xlim, ylim=ylim, &
+                          grid=grid, legend=legend, savefig=savefig, show=show)
     end subroutine ax_fill_between
 
-    subroutine ax_fill_betweenx(self, y, x1, x2, color, label, alpha, where, &
-                                hatch, edgecolor)
+    subroutine ax_fill_betweenx(self, y, x1, x2, color, label, alpha, mask, &
+                                hatch, edgecolor, &
+                                title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: y(:), x1(:)
-        real(dp), intent(in), optional :: x2(:)
+        real(dp), intent(in), optional :: x2(:), xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label, hatch, edgecolor
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         real(dp), intent(in), optional :: alpha
-        logical, intent(in), optional :: where(:)
+        logical, intent(in), optional :: mask(:), grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_args("fill_betweenx", "xlim", xlim)
+        call check_finite_args("fill_betweenx", "ylim", ylim)
         call check_unit_arg("fill_betweenx", "alpha", alpha)
 
         call ax_sca(self)
-        call fill_betweenx(y, x1, x2, color, label, alpha, where, hatch, edgecolor)
+        call fill_betweenx(y, x1, x2, color, label, alpha, mask, hatch, edgecolor, &
+                           title=title, xlabel=xlabel, ylabel=ylabel, xlim=xlim, ylim=ylim, &
+                           grid=grid, legend=legend, savefig=savefig, show=show)
     end subroutine ax_fill_betweenx
 
     subroutine ax_stackplot(self, x, y, labels, colors, alpha)
@@ -1605,14 +1763,18 @@ contains
     end subroutine ax_stackplot
 
     subroutine ax_errorbar(self, x, y, yerr, fmt, color, label, capsize, &
-                           marker, xerr, yerr_lo, yerr_hi, xerr_lo, xerr_hi)
+                           marker, xerr, yerr_lo, yerr_hi, xerr_lo, xerr_hi, &
+                           title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: x(:), y(:)
         real(dp), intent(in), optional :: yerr(:), xerr(:)
         real(dp), intent(in), optional :: yerr_lo(:), yerr_hi(:)
         real(dp), intent(in), optional :: xerr_lo(:), xerr_hi(:)
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
         character(len=*), intent(in), optional :: fmt, color, label, marker
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         real(dp), intent(in), optional :: capsize
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_errors_arg("errorbar", "yerr", yerr)
@@ -1621,25 +1783,36 @@ contains
         call check_errors_arg("errorbar", "yerr_hi", yerr_hi)
         call check_errors_arg("errorbar", "xerr_lo", xerr_lo)
         call check_errors_arg("errorbar", "xerr_hi", xerr_hi)
+        call check_finite_args("errorbar", "xlim", xlim)
+        call check_finite_args("errorbar", "ylim", ylim)
         call check_size_arg("errorbar", "capsize", capsize)
 
         call ax_sca(self)
         call errorbar(x, y, yerr, fmt, color, label, capsize, marker, xerr, &
-                      yerr_lo, yerr_hi, xerr_lo, xerr_hi)
+                      yerr_lo, yerr_hi, xerr_lo, xerr_hi, &
+                      title=title, xlabel=xlabel, ylabel=ylabel, xlim=xlim, ylim=ylim, &
+                      grid=grid, legend=legend, savefig=savefig, show=show)
     end subroutine ax_errorbar
 
-    subroutine ax_step(self, x, y, where, label, color, lw, linestyle, alpha)
+    subroutine ax_step(self, x, y, where, label, color, lw, linestyle, alpha, &
+                       title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: x(:), y(:)
         character(len=*), intent(in), optional :: where, label, color, linestyle
-        real(dp), intent(in), optional :: lw, alpha
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        real(dp), intent(in), optional :: lw, alpha, xlim(2), ylim(2)
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_size_arg("step", "lw", lw)
         call check_unit_arg("step", "alpha", alpha)
+        call check_finite_args("step", "xlim", xlim)
+        call check_finite_args("step", "ylim", ylim)
 
         call ax_sca(self)
-        call step(x, y, where, label, color, lw, linestyle, alpha)
+        call step(x, y, where, label, color, lw, linestyle, alpha, &
+                  title=title, xlabel=xlabel, ylabel=ylabel, xlim=xlim, ylim=ylim, &
+                  grid=grid, legend=legend, savefig=savefig, show=show)
     end subroutine ax_step
 
     subroutine ax_set_polar(self)
@@ -1647,6 +1820,70 @@ contains
         call ax_sca(self)
         call set_polar()
     end subroutine ax_set_polar
+
+    subroutine ax_set_rlim(self, rmin, rmax)
+        class(axes), intent(in) :: self
+        real(dp), intent(in) :: rmin, rmax
+
+        ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_arg("set_rlim", "rmin", rmin)
+        call check_finite_arg("set_rlim", "rmax", rmax)
+
+        call ax_sca(self)
+        call set_rlim(rmin, rmax)
+    end subroutine ax_set_rlim
+
+    subroutine ax_set_rorigin(self, r0)
+        class(axes), intent(in) :: self
+        real(dp), intent(in) :: r0
+
+        ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_arg("set_rorigin", "r0", r0)
+
+        call ax_sca(self)
+        call set_rorigin(r0)
+    end subroutine ax_set_rorigin
+
+    subroutine ax_set_theta_offset(self, offset)
+        class(axes), intent(in) :: self
+        real(dp), intent(in) :: offset
+
+        ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_arg("set_theta_offset", "offset", offset)
+
+        call ax_sca(self)
+        call set_theta_offset(offset)
+    end subroutine ax_set_theta_offset
+
+    subroutine ax_set_theta_direction(self, direction)
+        class(axes), intent(in) :: self
+        integer, intent(in) :: direction
+        call ax_sca(self)
+        call set_theta_direction(direction)
+    end subroutine ax_set_theta_direction
+
+    subroutine ax_set_thetalimits(self, tmin, tmax)
+        class(axes), intent(in) :: self
+        real(dp), intent(in) :: tmin, tmax
+
+        ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_arg("set_thetalimits", "tmin", tmin)
+        call check_finite_arg("set_thetalimits", "tmax", tmax)
+
+        call ax_sca(self)
+        call set_thetalimits(tmin, tmax)
+    end subroutine ax_set_thetalimits
+
+    subroutine ax_set_thetagrids(self, angles)
+        class(axes), intent(in) :: self
+        real(dp), intent(in) :: angles(:)
+
+        ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_args("set_thetagrids", "angles", angles)
+
+        call ax_sca(self)
+        call set_thetagrids(angles)
+    end subroutine ax_set_thetagrids
 
     subroutine ax_add_rectangle(self, xy, width, height, angle, facecolor, &
                                 edgecolor, lw, alpha, fill, hatch)
@@ -1741,31 +1978,93 @@ contains
         call axes3d(elev, azim)
     end subroutine ax_axes3d
 
-    subroutine ax_boxplot(self, y, position, width, color, label)
+    subroutine ax_boxplot(self, y, position, width, color, label, &
+                          title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: y(:)
-        real(dp), intent(in), optional :: position, width
+        real(dp), intent(in), optional :: position, width, xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_size_arg("boxplot", "width", width)
+        call check_finite_args("boxplot", "xlim", xlim)
+        call check_finite_args("boxplot", "ylim", ylim)
 
         call ax_sca(self)
-        call boxplot(y, position, width, color, label)
+        call boxplot(y, position, width, color, label, &
+                     title=title, xlabel=xlabel, ylabel=ylabel, xlim=xlim, ylim=ylim, &
+                     grid=grid, legend=legend, savefig=savefig, show=show)
     end subroutine ax_boxplot
 
-    subroutine ax_violinplot(self, y, position, width, color, label)
+    subroutine ax_boxplot_many(self, y, labels, positions, width, color, vert, notch, &
+                               showmeans, patch_artist, whis, &
+                               title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
+        class(axes), intent(in) :: self
+        real(dp), intent(in) :: y(:, :)
+        character(len=*), intent(in), optional :: labels(:), color
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        real(dp), intent(in), optional :: positions(:), width, whis, xlim(2), ylim(2)
+        logical, intent(in), optional :: vert, notch, showmeans, patch_artist
+        logical, intent(in), optional :: grid, legend, show
+
+        ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_size_arg("boxplot", "width", width)
+        call check_finite_arg("boxplot", "whis", whis)
+        call check_finite_args("boxplot", "xlim", xlim)
+        call check_finite_args("boxplot", "ylim", ylim)
+
+        call ax_sca(self)
+        call boxplot(y, labels, positions, width, color, vert, notch, showmeans, &
+                     patch_artist, whis, title=title, xlabel=xlabel, ylabel=ylabel, &
+                     xlim=xlim, ylim=ylim, grid=grid, legend=legend, &
+                     savefig=savefig, show=show)
+    end subroutine ax_boxplot_many
+
+    subroutine ax_violinplot(self, y, position, width, color, label, &
+                             title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: y(:)
-        real(dp), intent(in), optional :: position, width
+        real(dp), intent(in), optional :: position, width, xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_size_arg("violinplot", "width", width)
+        call check_finite_args("violinplot", "xlim", xlim)
+        call check_finite_args("violinplot", "ylim", ylim)
 
         call ax_sca(self)
-        call violinplot(y, position, width, color, label)
+        call violinplot(y, position, width, color, label, &
+                        title=title, xlabel=xlabel, ylabel=ylabel, xlim=xlim, ylim=ylim, &
+                        grid=grid, legend=legend, savefig=savefig, show=show)
     end subroutine ax_violinplot
+
+    subroutine ax_violinplot_many(self, y, labels, positions, width, color, vert, &
+                                  showmeans, showmedians, showextrema, &
+                                  title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                                  savefig, show)
+        class(axes), intent(in) :: self
+        real(dp), intent(in) :: y(:, :)
+        character(len=*), intent(in), optional :: labels(:), color
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        real(dp), intent(in), optional :: positions(:), width, xlim(2), ylim(2)
+        logical, intent(in), optional :: vert, showmeans, showmedians, showextrema
+        logical, intent(in), optional :: grid, legend, show
+
+        ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_size_arg("violinplot", "width", width)
+        call check_finite_args("violinplot", "xlim", xlim)
+        call check_finite_args("violinplot", "ylim", ylim)
+
+        call ax_sca(self)
+        call violinplot(y, labels, positions, width, color, vert, showmeans, &
+                        showmedians, showextrema, title=title, xlabel=xlabel, &
+                        ylabel=ylabel, xlim=xlim, ylim=ylim, grid=grid, legend=legend, &
+                        savefig=savefig, show=show)
+    end subroutine ax_violinplot_many
 
     subroutine ax_broken_barh(self, xranges, yrange, color, alpha, edgecolor, lw)
         class(axes), intent(in) :: self
@@ -2173,28 +2472,37 @@ contains
                        labelsep, labelcolor, fontsize)
     end subroutine ax_quiverkey
 
-    subroutine ax_stem(self, x, y, color, label, alpha)
+    subroutine ax_stem(self, x, y, color, label, alpha, &
+                       title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: x(:), y(:)
         character(len=*), intent(in), optional :: color, label
-        real(dp), intent(in), optional :: alpha
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        real(dp), intent(in), optional :: alpha, xlim(2), ylim(2)
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_unit_arg("stem", "alpha", alpha)
+        call check_finite_args("stem", "xlim", xlim)
+        call check_finite_args("stem", "ylim", ylim)
 
         call ax_sca(self)
-        call stem(x, y, color, label, alpha)
+        call stem(x, y, color, label, alpha, title=title, xlabel=xlabel, ylabel=ylabel, &
+                  xlim=xlim, ylim=ylim, grid=grid, legend=legend, savefig=savefig, show=show)
     end subroutine ax_stem
 
     subroutine ax_imshow(self, z, cmap, vmin, vmax, extent, origin, aspect, &
                          norm, interpolation, boundaries, vcenter, gamma, &
-                         linthresh)
+                         linthresh, &
+                         title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: z(:, :)
         character(len=*), intent(in), optional :: cmap, origin, aspect, norm
         character(len=*), intent(in), optional :: interpolation
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         real(dp), intent(in), optional :: vmin, vmax, extent(4), boundaries(:)
-        real(dp), intent(in), optional :: vcenter, gamma, linthresh
+        real(dp), intent(in), optional :: vcenter, gamma, linthresh, xlim(2), ylim(2)
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_arg("imshow", "vmin", vmin)
@@ -2204,23 +2512,34 @@ contains
         call check_finite_arg("imshow", "vcenter", vcenter)
         call check_positive_arg("imshow", "gamma", gamma)
         call check_thresh_arg("imshow", "linthresh", linthresh)
+        call check_finite_args("imshow", "xlim", xlim)
+        call check_finite_args("imshow", "ylim", ylim)
 
         call ax_sca(self)
         call imshow(z, cmap, vmin, vmax, extent, origin, aspect, norm, &
-                    interpolation, boundaries, vcenter, gamma, linthresh)
+                    interpolation, boundaries, vcenter, gamma, linthresh, &
+                    title=title, xlabel=xlabel, ylabel=ylabel, xlim=xlim, ylim=ylim, &
+                    grid=grid, legend=legend, savefig=savefig, show=show)
     end subroutine ax_imshow
 
-    subroutine ax_imshow_rgb(self, z, extent, origin, aspect)
+    subroutine ax_imshow_rgb(self, z, extent, origin, aspect, &
+                             title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: z(:, :, :)
         character(len=*), intent(in), optional :: origin, aspect
-        real(dp), intent(in), optional :: extent(4)
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        real(dp), intent(in), optional :: extent(4), xlim(2), ylim(2)
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_args("imshow", "extent", extent)
+        call check_finite_args("imshow", "xlim", xlim)
+        call check_finite_args("imshow", "ylim", ylim)
 
         call ax_sca(self)
-        call imshow(z, extent, origin, aspect)
+        call imshow(z, extent, origin, aspect, title=title, xlabel=xlabel, ylabel=ylabel, &
+                    xlim=xlim, ylim=ylim, grid=grid, legend=legend, &
+                    savefig=savefig, show=show)
     end subroutine ax_imshow_rgb
 
     subroutine ax_xaxis_date(self)
@@ -2236,11 +2555,15 @@ contains
     end subroutine ax_yaxis_date
 
     subroutine ax_pcolormesh(self, x, y, c, cmap, vmin, vmax, norm, vcenter, &
-                             gamma, linthresh)
+                             gamma, linthresh, &
+                             title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: x(:), y(:), c(:, :)
         character(len=*), intent(in), optional :: cmap, norm
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         real(dp), intent(in), optional :: vmin, vmax, vcenter, gamma, linthresh
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_arg("pcolormesh", "vmin", vmin)
@@ -2248,9 +2571,13 @@ contains
         call check_finite_arg("pcolormesh", "vcenter", vcenter)
         call check_positive_arg("pcolormesh", "gamma", gamma)
         call check_thresh_arg("pcolormesh", "linthresh", linthresh)
+        call check_finite_args("pcolormesh", "xlim", xlim)
+        call check_finite_args("pcolormesh", "ylim", ylim)
 
         call ax_sca(self)
-        call pcolormesh(x, y, c, cmap, vmin, vmax, norm, vcenter, gamma, linthresh)
+        call pcolormesh(x, y, c, cmap, vmin, vmax, norm, vcenter, gamma, linthresh, &
+                        title=title, xlabel=xlabel, ylabel=ylabel, xlim=xlim, ylim=ylim, &
+                        grid=grid, legend=legend, savefig=savefig, show=show)
     end subroutine ax_pcolormesh
 
     subroutine ax_clabel(self, fontsize)
@@ -2264,32 +2591,46 @@ contains
         call clabel(fontsize)
     end subroutine ax_clabel
 
-    subroutine ax_contour(self, z, levels, cmap, extent)
+    subroutine ax_contour(self, z, levels, cmap, extent, &
+                          title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: z(:, :)
-        real(dp), intent(in), optional :: levels(:), extent(4)
+        real(dp), intent(in), optional :: levels(:), extent(4), xlim(2), ylim(2)
         character(len=*), intent(in), optional :: cmap
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_args("contour", "levels", levels)
         call check_finite_args("contour", "extent", extent)
+        call check_finite_args("contour", "xlim", xlim)
+        call check_finite_args("contour", "ylim", ylim)
 
         call ax_sca(self)
-        call contour(z, levels, cmap, extent)
+        call contour(z, levels, cmap, extent, title=title, xlabel=xlabel, ylabel=ylabel, &
+                     xlim=xlim, ylim=ylim, grid=grid, legend=legend, &
+                     savefig=savefig, show=show)
     end subroutine ax_contour
 
-    subroutine ax_contourf(self, z, levels, cmap, extent)
+    subroutine ax_contourf(self, z, levels, cmap, extent, &
+                           title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         class(axes), intent(in) :: self
         real(dp), intent(in) :: z(:, :)
-        real(dp), intent(in), optional :: levels(:), extent(4)
+        real(dp), intent(in), optional :: levels(:), extent(4), xlim(2), ylim(2)
         character(len=*), intent(in), optional :: cmap
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_args("contourf", "levels", levels)
         call check_finite_args("contourf", "extent", extent)
+        call check_finite_args("contourf", "xlim", xlim)
+        call check_finite_args("contourf", "ylim", ylim)
 
         call ax_sca(self)
-        call contourf(z, levels, cmap, extent)
+        call contourf(z, levels, cmap, extent, title=title, xlabel=xlabel, ylabel=ylabel, &
+                      xlim=xlim, ylim=ylim, grid=grid, legend=legend, &
+                      savefig=savefig, show=show)
     end subroutine ax_contourf
 
     subroutine ax_colorbar(self, label, orientation, fraction, pad, shrink, aspect)
@@ -3604,11 +3945,14 @@ contains
     ! equivalents. Fortran cannot overload one dummy as scalar-or-array, so
     ! they are separate keywords rather than matplotlib's single s= and c=.
     subroutine scatter(x, y, s, c, marker, label, alpha, sizes, cvals, cmap, vmin, vmax, &
-                       edgecolors, linewidths)
+                       edgecolors, linewidths, &
+                       title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: x(:), y(:)
         real(dp), intent(in), optional :: s, alpha, vmin, vmax, linewidths
-        real(dp), intent(in), optional :: sizes(:), cvals(:)
+        real(dp), intent(in), optional :: sizes(:), cvals(:), xlim(2), ylim(2)
         character(len=*), intent(in), optional :: c, marker, label, cmap, edgecolors
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
         integer :: is, n, k, id
         real(dp) :: lo, hi
 
@@ -3618,6 +3962,8 @@ contains
         call check_finite_arg("scatter", "vmin", vmin)
         call check_finite_arg("scatter", "vmax", vmax)
         call check_size_arg("scatter", "linewidths", linewidths)
+        call check_finite_args("scatter", "xlim", xlim)
+        call check_finite_args("scatter", "ylim", ylim)
 
         call ensure_fig()
         if (present(marker)) then
@@ -3628,43 +3974,46 @@ contains
                             linestyle="None", alpha=alpha)
         end if
         is = ax(cur_i)%n_series
-        if (is < 1) return
-        n = ax(cur_i)%series(is)%n
+        if (is >= 1) then
+            n = ax(cur_i)%series(is)%n
 
-        ! matplotlib draws scatter markers with no edge at all by default,
-        ! so an edge only appears once one is asked for.
-        if (present(edgecolors)) &
-            ax(cur_i)%series(is)%mec = resolve_color(edgecolors)
-        if (present(linewidths)) ax(cur_i)%series(is)%mew = max(linewidths, 0.0_dp)
+            ! matplotlib draws scatter markers with no edge at all by default,
+            ! so an edge only appears once one is asked for.
+            if (present(edgecolors)) &
+                ax(cur_i)%series(is)%mec = resolve_color(edgecolors)
+            if (present(linewidths)) ax(cur_i)%series(is)%mew = max(linewidths, 0.0_dp)
 
-        ! matplotlib's s is an area in points squared.
-        if (present(s)) ax(cur_i)%series(is)%markersize = sqrt(max(s, 0.0_dp))
-        if (present(sizes)) then
-            allocate (ax(cur_i)%series(is)%psize(n))
-            do k = 1, n
-                ax(cur_i)%series(is)%psize(k) = &
-                    sqrt(max(sizes(min(k, size(sizes))), 0.0_dp))
-            end do
+            ! matplotlib's s is an area in points squared.
+            if (present(s)) ax(cur_i)%series(is)%markersize = sqrt(max(s, 0.0_dp))
+            if (present(sizes)) then
+                allocate (ax(cur_i)%series(is)%psize(n))
+                do k = 1, n
+                    ax(cur_i)%series(is)%psize(k) = &
+                        sqrt(max(sizes(min(k, size(sizes))), 0.0_dp))
+                end do
+            end if
+
+            if (present(cvals)) then
+                id = CMAP_VIRIDIS
+                if (present(cmap)) id = cmap_from_str(cmap)
+                lo = minval(cvals)
+                hi = maxval(cvals)
+                if (present(vmin)) lo = vmin
+                if (present(vmax)) hi = vmax
+                if (hi <= lo) hi = lo + 1.0_dp
+                allocate (ax(cur_i)%series(is)%pcolor(n))
+                do k = 1, n
+                    ax(cur_i)%series(is)%pcolor(k) = &
+                        cmap_color(id, lin_frac(cvals(min(k, size(cvals))), lo, hi))
+                end do
+                ax(cur_i)%has_cmap_src = .true.
+                ax(cur_i)%img_cmap = id
+                ax(cur_i)%img_vmin = lo
+                ax(cur_i)%img_vmax = hi
+            end if
         end if
-
-        if (present(cvals)) then
-            id = CMAP_VIRIDIS
-            if (present(cmap)) id = cmap_from_str(cmap)
-            lo = minval(cvals)
-            hi = maxval(cvals)
-            if (present(vmin)) lo = vmin
-            if (present(vmax)) hi = vmax
-            if (hi <= lo) hi = lo + 1.0_dp
-            allocate (ax(cur_i)%series(is)%pcolor(n))
-            do k = 1, n
-                ax(cur_i)%series(is)%pcolor(k) = &
-                    cmap_color(id, lin_frac(cvals(min(k, size(cvals))), lo, hi))
-            end do
-            ax(cur_i)%has_cmap_src = .true.
-            ax(cur_i)%img_cmap = id
-            ax(cur_i)%img_vmin = lo
-            ax(cur_i)%img_vmax = hi
-        end if
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine scatter
 
     ! Choose the axis transform explicitly: "linear", "log" or "symlog".
@@ -3851,11 +4200,14 @@ contains
     ! origin="upper", row 1 is drawn at the top, which is why that case gives
     ! a descending y axis exactly as matplotlib does.
     subroutine imshow_z(z, cmap, vmin, vmax, extent, origin, aspect, norm, &
-                        interpolation, boundaries, vcenter, gamma, linthresh)
+                        interpolation, boundaries, vcenter, gamma, linthresh, &
+                        title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: z(:, :)
         character(len=*), intent(in), optional :: cmap, origin, aspect, norm, interpolation
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         real(dp), intent(in), optional :: vmin, vmax, extent(4), boundaries(:)
-        real(dp), intent(in), optional :: vcenter, gamma, linthresh
+        real(dp), intent(in), optional :: vcenter, gamma, linthresh, xlim(2), ylim(2)
+        logical, intent(in), optional :: grid, legend, show
         integer :: nr, nc
         real(dp) :: lo, hi
 
@@ -3867,11 +4219,17 @@ contains
         call check_finite_arg("imshow", "vcenter", vcenter)
         call check_positive_arg("imshow", "gamma", gamma)
         call check_thresh_arg("imshow", "linthresh", linthresh)
+        call check_finite_args("imshow", "xlim", xlim)
+        call check_finite_args("imshow", "ylim", ylim)
 
         call ensure_fig()
         nr = size(z, 1)
         nc = size(z, 2)
-        if (nr < 1 .or. nc < 1) return
+        if (nr < 1 .or. nc < 1) then
+            call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                                   savefig, show)
+            return
+        end if
 
         if (allocated(ax(cur_i)%img)) deallocate (ax(cur_i)%img)
         allocate (ax(cur_i)%img(nr, nc))
@@ -3939,26 +4297,37 @@ contains
         if (present(aspect)) then
             if (trim(aspect) == "auto") ax(cur_i)%aspect = 0.0_dp
         end if
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine imshow_z
 
     ! An image whose colours are given directly: z is (row, column, channel)
     ! with three channels for RGB or four for RGBA, each in 0..1 as
     ! matplotlib reads a float array. There is nothing here for a colorbar
     ! to describe, so none is offered.
-    subroutine imshow_rgb(z, extent, origin, aspect)
+    subroutine imshow_rgb(z, extent, origin, aspect, &
+                          title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: z(:, :, :)
         character(len=*), intent(in), optional :: origin, aspect
-        real(dp), intent(in), optional :: extent(4)
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        real(dp), intent(in), optional :: extent(4), xlim(2), ylim(2)
+        logical, intent(in), optional :: grid, legend, show
         integer :: nr, nc, nch
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_args("imshow", "extent", extent)
+        call check_finite_args("imshow", "xlim", xlim)
+        call check_finite_args("imshow", "ylim", ylim)
 
         call ensure_fig()
         nr = size(z, 1)
         nc = size(z, 2)
         nch = size(z, 3)
-        if (nr < 1 .or. nc < 1 .or. nch < 3) return
+        if (nr < 1 .or. nc < 1 .or. nch < 3) then
+            call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                                   savefig, show)
+            return
+        end if
 
         if (allocated(ax(cur_i)%img)) deallocate (ax(cur_i)%img)
         allocate (ax(cur_i)%img(nr, nc))
@@ -3985,6 +4354,8 @@ contains
         if (present(aspect)) then
             if (trim(aspect) == "auto") ax(cur_i)%aspect = 0.0_dp
         end if
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine imshow_rgb
 
     ! matplotlib's spy for a dense matrix: a marker at every entry whose
@@ -4876,10 +5247,14 @@ contains
     ! they are the same length as the samples they are taken as centres,
     ! which is matplotlib's shading="nearest".
     subroutine pcolormesh(x, y, c, cmap, vmin, vmax, norm, vcenter, gamma, &
-                          linthresh)
+                          linthresh, &
+                          title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: x(:), y(:), c(:, :)
         character(len=*), intent(in), optional :: cmap, norm
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         real(dp), intent(in), optional :: vmin, vmax, vcenter, gamma, linthresh
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
+        logical, intent(in), optional :: grid, legend, show
         integer :: nr, nc
         real(dp) :: lo, hi
 
@@ -4889,12 +5264,17 @@ contains
         call check_finite_arg("pcolormesh", "vcenter", vcenter)
         call check_positive_arg("pcolormesh", "gamma", gamma)
         call check_thresh_arg("pcolormesh", "linthresh", linthresh)
+        call check_finite_args("pcolormesh", "xlim", xlim)
+        call check_finite_args("pcolormesh", "ylim", ylim)
 
         call ensure_fig()
         nr = size(c, 1)
         nc = size(c, 2)
-        if (nr < 1 .or. nc < 1) return
-        if (size(x) < nc .or. size(y) < nr) return
+        if (nr < 1 .or. nc < 1 .or. size(x) < nc .or. size(y) < nr) then
+            call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                                   savefig, show)
+            return
+        end if
 
         if (allocated(ax(cur_i)%img)) deallocate (ax(cur_i)%img)
         allocate (ax(cur_i)%img(nr, nc))
@@ -4933,20 +5313,29 @@ contains
                              minval(ax(cur_i)%mesh_y), maxval(ax(cur_i)%mesh_y)]
         ! A mesh does not force a square aspect, unlike an image.
         ax(cur_i)%aspect = 0.0_dp
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine pcolormesh
 
     ! matplotlib's pcolor differs from pcolormesh only in how it is drawn,
     ! and both come out of one cell loop here.
-    subroutine pcolor(x, y, c, cmap, vmin, vmax, norm)
+    subroutine pcolor(x, y, c, cmap, vmin, vmax, norm, &
+                      title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: x(:), y(:), c(:, :)
         character(len=*), intent(in), optional :: cmap, norm
-        real(dp), intent(in), optional :: vmin, vmax
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        real(dp), intent(in), optional :: vmin, vmax, xlim(2), ylim(2)
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_arg("pcolor", "vmin", vmin)
         call check_finite_arg("pcolor", "vmax", vmax)
+        call check_finite_args("pcolor", "xlim", xlim)
+        call check_finite_args("pcolor", "ylim", ylim)
 
-        call pcolormesh(x, y, c, cmap, vmin, vmax, norm)
+        call pcolormesh(x, y, c, cmap, vmin, vmax, norm, &
+                        title=title, xlabel=xlabel, ylabel=ylabel, xlim=xlim, ylim=ylim, &
+                        grid=grid, legend=legend, savefig=savefig, show=show)
     end subroutine pcolor
 
     ! n+1 edges from either the edges themselves or the n cell centres.
@@ -5567,16 +5956,23 @@ contains
         ax(cur_i)%tight_lim = .true.
     end subroutine add_tricontour
 
-    subroutine contour(z, levels, cmap, extent)
+    subroutine contour(z, levels, cmap, extent, &
+                       title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: z(:, :)
-        real(dp), intent(in), optional :: levels(:), extent(4)
+        real(dp), intent(in), optional :: levels(:), extent(4), xlim(2), ylim(2)
         character(len=*), intent(in), optional :: cmap
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_args("contour", "levels", levels)
         call check_finite_args("contour", "extent", extent)
+        call check_finite_args("contour", "xlim", xlim)
+        call check_finite_args("contour", "ylim", ylim)
 
         call add_contour(z, levels, cmap, extent, .false.)
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine contour
 
     ! Write each level into its own contour line. There is nothing to
@@ -5593,16 +5989,23 @@ contains
         if (present(fontsize)) ax(cur_i)%clab_size = fontsize
     end subroutine clabel
 
-    subroutine contourf(z, levels, cmap, extent)
+    subroutine contourf(z, levels, cmap, extent, &
+                        title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: z(:, :)
-        real(dp), intent(in), optional :: levels(:), extent(4)
+        real(dp), intent(in), optional :: levels(:), extent(4), xlim(2), ylim(2)
         character(len=*), intent(in), optional :: cmap
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_args("contourf", "levels", levels)
         call check_finite_args("contourf", "extent", extent)
+        call check_finite_args("contourf", "xlim", xlim)
+        call check_finite_args("contourf", "ylim", ylim)
 
         call add_contour(z, levels, cmap, extent, .true.)
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine contourf
 
     ! z is indexed (row, column) with row 1 at the bottom, which is how
@@ -5655,23 +6058,35 @@ contains
     ! Staircase line. matplotlib draws this as an ordinary line through a
     ! doubled-up sequence of points, so building that sequence here is enough
     ! and the renderer needs to know nothing about steps.
-    subroutine step(x, y, where, label, color, lw, linestyle, alpha)
+    subroutine step(x, y, where, label, color, lw, linestyle, alpha, &
+                    title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: x(:), y(:)
         character(len=*), intent(in), optional :: where, label, color, linestyle
-        real(dp), intent(in), optional :: lw, alpha
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        real(dp), intent(in), optional :: lw, alpha, xlim(2), ylim(2)
+        logical, intent(in), optional :: grid, legend, show
         character(len=8) :: w
         real(dp), allocatable :: sx(:), sy(:)
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_size_arg("step", "lw", lw)
         call check_unit_arg("step", "alpha", alpha)
+        call check_finite_args("step", "xlim", xlim)
+        call check_finite_args("step", "ylim", ylim)
 
         w = "pre"
         if (present(where)) w = where
         call stair_points(x, y, w, sx, sy)
-        if (size(sx) == 0) return
+        if (size(sx) == 0) then
+            call ensure_fig()
+            call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                                   savefig, show)
+            return
+        end if
         call plot(sx, sy, label=label, color=color, lw=lw, &
-                  linestyle=linestyle, alpha=alpha)
+                  linestyle=linestyle, alpha=alpha, &
+                  title=title, xlabel=xlabel, ylabel=ylabel, xlim=xlim, ylim=ylim, &
+                  grid=grid, legend=legend, savefig=savefig, show=show)
     end subroutine step
 
     ! matplotlib spells the same three shapes two ways: where= for step and
@@ -5740,57 +6155,80 @@ contains
 
     ! Horizontal bars: y locates each bar and width is its length.
     subroutine barh_num(y, width, height, color, label, alpha, left, colors, &
-                        edgecolor, linewidth, hatch)
+                        edgecolor, linewidth, hatch, &
+                        title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: y(:), width(:)
         real(dp), intent(in), optional :: height, alpha, left(:), linewidth
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label, edgecolor, hatch
         character(len=*), intent(in), optional :: colors(:)
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
         integer :: is
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_arg("barh", "height", height)
         call check_unit_arg("barh", "alpha", alpha)
         call check_size_arg("barh", "linewidth", linewidth)
+        call check_finite_args("barh", "xlim", xlim)
+        call check_finite_args("barh", "ylim", ylim)
 
         call ensure_fig()
         is = new_shape_series(SERIES_BARH, y, width, color, label, alpha)
-        if (is < 1) return
-        if (present(height)) ax(cur_i)%series(is)%width = height
-        call bar_options(is, left, colors, edgecolor, linewidth, hatch)
+        if (is >= 1) then
+            if (present(height)) ax(cur_i)%series(is)%width = height
+            call bar_options(is, left, colors, edgecolor, linewidth, hatch)
+        end if
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine barh_num
 
     subroutine barh_cat(cats, width, height, color, label, alpha, left, &
-                        colors, edgecolor, linewidth, hatch)
+                        colors, edgecolor, linewidth, hatch, &
+                        title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         character(len=*), intent(in) :: cats(:)
         real(dp), intent(in) :: width(:)
         real(dp), intent(in), optional :: height, alpha, left(:), linewidth
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label, edgecolor, hatch
         character(len=*), intent(in), optional :: colors(:)
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_arg("barh", "height", height)
         call check_unit_arg("barh", "alpha", alpha)
         call check_size_arg("barh", "linewidth", linewidth)
+        call check_finite_args("barh", "xlim", xlim)
+        call check_finite_args("barh", "ylim", ylim)
 
         call barh_num(category_positions(size(cats)), width, height, color, &
                       label, alpha, left, colors, edgecolor, linewidth, hatch)
         call yticks(category_positions(size(cats)), cats)
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine barh_cat
 
     ! Markers on stalks rising from y = 0, with a baseline along the bottom.
-    subroutine stem(x, y, color, label, alpha)
+    subroutine stem(x, y, color, label, alpha, &
+                    title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: x(:), y(:)
         character(len=*), intent(in), optional :: color, label
-        real(dp), intent(in), optional :: alpha
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        real(dp), intent(in), optional :: alpha, xlim(2), ylim(2)
+        logical, intent(in), optional :: grid, legend, show
         integer :: is
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_unit_arg("stem", "alpha", alpha)
+        call check_finite_args("stem", "xlim", xlim)
+        call check_finite_args("stem", "ylim", ylim)
 
         call ensure_fig()
         is = new_shape_series(SERIES_STEM, x, y, color, label, alpha)
-        if (is < 1) return
-        ax(cur_i)%series(is)%marker = MARKER_CIRCLE
+        if (is >= 1) ax(cur_i)%series(is)%marker = MARKER_CIRCLE
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine stem
 
     ! Turn the current axes into a polar one: angle along x, radius along y.
@@ -5817,6 +6255,102 @@ contains
         call plot(theta, r, color=color, label=label, lw=lw, &
                   linestyle=linestyle, marker=marker, alpha=alpha)
     end subroutine polar
+
+    ! The polar setters, as matplotlib's PolarAxes takes them. All of them
+    ! act on the current axes, and none but the radial and angular limits
+    ! check more than that their arguments are numbers: the rest of the
+    ! sense they make is checked where the picture is drawn.
+
+    ! Set the radial limits, as set_rlim does: rmin sits at the middle of
+    ! the circle (or at the rorigin, when one is set) and rmax on its rim.
+    subroutine set_rlim(rmin, rmax)
+        real(dp), intent(in) :: rmin, rmax
+
+        ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_arg("set_rlim", "rmin", rmin)
+        call check_finite_arg("set_rlim", "rmax", rmax)
+
+        if (.not. rmax > rmin) &
+            call contract_error("set_rlim: rmax must be greater than rmin, got " &
+                                //arg_str(rmin)//" and "//arg_str(rmax))
+        call ensure_fig()
+        call user_limits("set_rlim", rmin, rmax, ax(cur_i)%ymin_user, ax(cur_i)%ymax_user)
+        ax(cur_i)%ylim_set = .true.
+    end subroutine set_rlim
+
+    ! Move the radius the middle of the circle stands for: an r0 below the
+    ! lower radial limit leaves a hole in the middle, as matplotlib's
+    ! set_rorigin does.
+    subroutine set_rorigin(r0)
+        real(dp), intent(in) :: r0
+
+        ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_arg("set_rorigin", "r0", r0)
+
+        call ensure_fig()
+        ax(cur_i)%rorigin_set = .true.
+        ax(cur_i)%rorigin_val = r0
+    end subroutine set_rorigin
+
+    ! Put the zero of theta at offset radians round from the right,
+    ! anticlockwise, as matplotlib's set_theta_offset does.
+    subroutine set_theta_offset(offset)
+        real(dp), intent(in) :: offset
+
+        ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_arg("set_theta_offset", "offset", offset)
+
+        call ensure_fig()
+        ax(cur_i)%theta_offset = offset
+    end subroutine set_theta_offset
+
+    ! Run theta anticlockwise (1) or clockwise (-1), as matplotlib's
+    ! set_theta_direction does.
+    subroutine set_theta_direction(direction)
+        integer, intent(in) :: direction
+
+        call ensure_fig()
+        if (direction /= 1 .and. direction /= -1) &
+            call contract_error("set_theta_direction: direction must be 1 or -1, got " &
+                                //int_to_str(direction))
+        ax(cur_i)%theta_dir = real(direction, dp)
+    end subroutine set_theta_direction
+
+    ! Cut the angles drawn to tmin..tmax, radians, as matplotlib's
+    ! set_thetalimits does: the grid, the angle labels and the frame keep
+    ! to the sector.
+    subroutine set_thetalimits(tmin, tmax)
+        real(dp), intent(in) :: tmin, tmax
+
+        ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_arg("set_thetalimits", "tmin", tmin)
+        call check_finite_arg("set_thetalimits", "tmax", tmax)
+
+        if (.not. tmax > tmin) &
+            call contract_error("set_thetalimits: tmax must be greater than tmin, got " &
+                                //arg_str(tmin)//" and "//arg_str(tmax))
+        call ensure_fig()
+        ax(cur_i)%thetalim_set = .true.
+        ax(cur_i)%thetamin = tmin
+        ax(cur_i)%thetamax = tmax
+    end subroutine set_thetalimits
+
+    ! Lay the angular grid out by hand, as matplotlib's set_thetagrids takes
+    ! it: the angles, in degrees, where the spokes and their degree labels
+    ! go. The angular limits keep to cutting them away. More angles than an
+    ! axes can carry are dropped from the end.
+    subroutine set_thetagrids(angles)
+        real(dp), intent(in) :: angles(:)
+        integer :: n
+
+        ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_args("set_thetagrids", "angles", angles)
+
+        call ensure_fig()
+        n = min(size(angles), MAX_TICKS)
+        ax(cur_i)%n_thetaticks = n
+        ax(cur_i)%thetatick_pos(1:n) = angles(1:n)*PI/180.0_dp
+    end subroutine set_thetagrids
 
     ! ----------------------------------------------------------------------
     ! Patches: plain shapes in data coordinates. Each one is kept as the
@@ -6483,41 +7017,52 @@ contains
     ! by passing matplotlib's list; datasets of one size can go in together
     ! as a matrix, a row to each.
     subroutine boxplot_one(y, position, width, color, label, vert, notch, &
-                           showmeans, patch_artist, whis)
+                           showmeans, patch_artist, whis, &
+                           title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: y(:)
-        real(dp), intent(in), optional :: position, width, whis
+        real(dp), intent(in), optional :: position, width, whis, xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         logical, intent(in), optional :: vert, notch, showmeans, patch_artist
+        logical, intent(in), optional :: grid, legend, show
         integer :: is
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_size_arg("boxplot", "width", width)
         call check_finite_arg("boxplot", "whis", whis)
+        call check_finite_args("boxplot", "xlim", xlim)
+        call check_finite_args("boxplot", "ylim", ylim)
 
         call add_dist_series(SERIES_BOX, y, position, width, color, label, 0.15_dp)
         is = ax(cur_i)%n_series
-        if (is < 1) return
-        if (present(vert)) ax(cur_i)%series(is)%box_vert = vert
-        if (present(notch)) ax(cur_i)%series(is)%box_notch = notch
-        if (present(showmeans)) ax(cur_i)%series(is)%box_mean = showmeans
-        if (present(whis)) ax(cur_i)%series(is)%whis = whis
-        if (present(patch_artist)) then
-            ax(cur_i)%series(is)%box_fill = patch_artist
-            ! A filled box takes the first cycle colour, as matplotlib's
-            ! patch_artist boxes do, and keeps its black furniture.
-            if (patch_artist .and. .not. present(color)) &
-                ax(cur_i)%series(is)%hcolor = cycle_color(0)
+        if (is >= 1) then
+            if (present(vert)) ax(cur_i)%series(is)%box_vert = vert
+            if (present(notch)) ax(cur_i)%series(is)%box_notch = notch
+            if (present(showmeans)) ax(cur_i)%series(is)%box_mean = showmeans
+            if (present(whis)) ax(cur_i)%series(is)%whis = whis
+            if (present(patch_artist)) then
+                ax(cur_i)%series(is)%box_fill = patch_artist
+                ! A filled box takes the first cycle colour, as matplotlib's
+                ! patch_artist boxes do, and keeps its black furniture.
+                if (patch_artist .and. .not. present(color)) &
+                    ax(cur_i)%series(is)%hcolor = cycle_color(0)
+            end if
         end if
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine boxplot_one
 
     ! A row per dataset. labels name the categories along the axis the
     ! boxes are ranged on.
     subroutine boxplot_many(y, labels, positions, width, color, vert, notch, &
-                            showmeans, patch_artist, whis)
+                            showmeans, patch_artist, whis, &
+                            title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: y(:, :)
         character(len=*), intent(in), optional :: labels(:), color
-        real(dp), intent(in), optional :: positions(:), width, whis
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        real(dp), intent(in), optional :: positions(:), width, whis, xlim(2), ylim(2)
         logical, intent(in), optional :: vert, notch, showmeans, patch_artist
+        logical, intent(in), optional :: grid, legend, show
         integer :: k, nk
         real(dp), allocatable :: pos(:)
         logical :: up
@@ -6525,10 +7070,16 @@ contains
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_size_arg("boxplot", "width", width)
         call check_finite_arg("boxplot", "whis", whis)
+        call check_finite_args("boxplot", "xlim", xlim)
+        call check_finite_args("boxplot", "ylim", ylim)
 
         call ensure_fig()
         nk = size(y, 1)
-        if (nk < 1) return
+        if (nk < 1) then
+            call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                                   savefig, show)
+            return
+        end if
         allocate (pos(nk))
         do k = 1, nk
             pos(k) = real(k, dp)
@@ -6548,46 +7099,66 @@ contains
                 call yticks(pos, labels)
             end if
         end if
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine boxplot_many
 
     subroutine violinplot_one(y, position, width, color, label, vert, showmeans, &
-                              showmedians, showextrema)
+                              showmedians, showextrema, &
+                              title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: y(:)
-        real(dp), intent(in), optional :: position, width
+        real(dp), intent(in), optional :: position, width, xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         logical, intent(in), optional :: vert, showmeans, showmedians, showextrema
+        logical, intent(in), optional :: grid, legend, show
         integer :: is
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_size_arg("violinplot", "width", width)
+        call check_finite_args("violinplot", "xlim", xlim)
+        call check_finite_args("violinplot", "ylim", ylim)
 
         call add_dist_series(SERIES_VIOLIN, y, position, width, color, label, 0.5_dp)
         is = ax(cur_i)%n_series
-        if (is < 1) return
-        if (present(vert)) ax(cur_i)%series(is)%box_vert = vert
-        if (present(showmeans)) ax(cur_i)%series(is)%box_mean = showmeans
-        ! matplotlib draws the extrema bars unless told not to, and the
-        ! median only when asked.
-        if (present(showmedians)) ax(cur_i)%series(is)%box_notch = showmedians
-        if (present(showextrema)) ax(cur_i)%series(is)%box_fill = .not. showextrema
+        if (is >= 1) then
+            if (present(vert)) ax(cur_i)%series(is)%box_vert = vert
+            if (present(showmeans)) ax(cur_i)%series(is)%box_mean = showmeans
+            ! matplotlib draws the extrema bars unless told not to, and the
+            ! median only when asked.
+            if (present(showmedians)) ax(cur_i)%series(is)%box_notch = showmedians
+            if (present(showextrema)) ax(cur_i)%series(is)%box_fill = .not. showextrema
+        end if
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine violinplot_one
 
     subroutine violinplot_many(y, labels, positions, width, color, vert, &
-                               showmeans, showmedians, showextrema)
+                               showmeans, showmedians, showextrema, &
+                               title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
         real(dp), intent(in) :: y(:, :)
         character(len=*), intent(in), optional :: labels(:), color
-        real(dp), intent(in), optional :: positions(:), width
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        real(dp), intent(in), optional :: positions(:), width, xlim(2), ylim(2)
         logical, intent(in), optional :: vert, showmeans, showmedians, showextrema
+        logical, intent(in), optional :: grid, legend, show
         integer :: k, nk
         real(dp), allocatable :: pos(:)
         logical :: up
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_size_arg("violinplot", "width", width)
+        call check_finite_args("violinplot", "xlim", xlim)
+        call check_finite_args("violinplot", "ylim", ylim)
 
         call ensure_fig()
         nk = size(y, 1)
-        if (nk < 1) return
+        if (nk < 1) then
+            call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                                   savefig, show)
+            return
+        end if
         allocate (pos(nk))
         do k = 1, nk
             pos(k) = real(k, dp)
@@ -6607,6 +7178,8 @@ contains
                 call yticks(pos, labels)
             end if
         end if
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine violinplot_many
 
     subroutine add_dist_series(kd, y, position, width, color, label, wdefault)
@@ -6693,13 +7266,16 @@ contains
     ! its own color, as matplotlib's list-valued color does.
     subroutine bar_num(x, height, width, color, label, alpha, bottom, colors, &
                        edgecolor, linewidth, hatch, yerr, align, tick_label, &
-                       ecolor, capsize)
+                       ecolor, capsize, &
+                       title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: x(:), height(:)
         real(dp), intent(in), optional :: width, alpha, bottom(:), linewidth
-        real(dp), intent(in), optional :: yerr(:), capsize
+        real(dp), intent(in), optional :: yerr(:), capsize, xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label, edgecolor, hatch
         character(len=*), intent(in), optional :: colors(:), align, ecolor
         character(len=*), intent(in), optional :: tick_label(:)
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
         real(dp), allocatable :: pos(:)
         integer :: is, n
 
@@ -6709,6 +7285,8 @@ contains
         call check_size_arg("bar", "linewidth", linewidth)
         call check_errors_arg("bar", "yerr", yerr)
         call check_size_arg("bar", "capsize", capsize)
+        call check_finite_args("bar", "xlim", xlim)
+        call check_finite_args("bar", "ylim", ylim)
 
         call ensure_fig()
         n = min(size(x), size(height))
@@ -6726,38 +7304,49 @@ contains
             end if
         end if
         is = new_shape_series(SERIES_BAR, pos, height, color, label, alpha)
-        if (is < 1) return
-        if (present(width)) ax(cur_i)%series(is)%width = width
-        call bar_options(is, bottom, colors, edgecolor, linewidth, hatch)
-        if (present(yerr)) then
-            call set_arm(ax(cur_i)%series(is)%eylo, n, yerr)
-            call set_arm(ax(cur_i)%series(is)%eyhi, n, yerr)
-            ! matplotlib draws bar error bars in black, with no caps unless
-            ! a capsize is asked for.
-            ax(cur_i)%series(is)%ecolor = "#000000"
-            ax(cur_i)%series(is)%ecap = 0.0_dp
-            if (present(ecolor)) ax(cur_i)%series(is)%ecolor = resolve_color(ecolor)
-            if (present(capsize)) ax(cur_i)%series(is)%ecap = capsize
+        if (is >= 1) then
+            if (present(width)) ax(cur_i)%series(is)%width = width
+            call bar_options(is, bottom, colors, edgecolor, linewidth, hatch)
+            if (present(yerr)) then
+                call set_arm(ax(cur_i)%series(is)%eylo, n, yerr)
+                call set_arm(ax(cur_i)%series(is)%eyhi, n, yerr)
+                ! matplotlib draws bar error bars in black, with no caps unless
+                ! a capsize is asked for.
+                ax(cur_i)%series(is)%ecolor = "#000000"
+                ax(cur_i)%series(is)%ecap = 0.0_dp
+                if (present(ecolor)) ax(cur_i)%series(is)%ecolor = resolve_color(ecolor)
+                if (present(capsize)) ax(cur_i)%series(is)%ecap = capsize
+            end if
+            if (present(tick_label)) call xticks(pos, tick_label)
         end if
-        if (present(tick_label)) call xticks(pos, tick_label)
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine bar_num
 
     subroutine bar_cat(cats, height, width, color, label, alpha, bottom, &
-                       colors, edgecolor, linewidth, hatch)
+                       colors, edgecolor, linewidth, hatch, &
+                       title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         character(len=*), intent(in) :: cats(:)
         real(dp), intent(in) :: height(:)
         real(dp), intent(in), optional :: width, alpha, bottom(:), linewidth
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label, edgecolor, hatch
         character(len=*), intent(in), optional :: colors(:)
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
         call check_finite_arg("bar", "width", width)
         call check_unit_arg("bar", "alpha", alpha)
         call check_size_arg("bar", "linewidth", linewidth)
+        call check_finite_args("bar", "xlim", xlim)
+        call check_finite_args("bar", "ylim", ylim)
 
         call bar_num(category_positions(size(cats)), height, width, color, &
                      label, alpha, bottom, colors, edgecolor, linewidth, hatch)
         call xticks(category_positions(size(cats)), cats)
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine bar_cat
 
     ! Categories sit at 0, 1, 2, ..., as matplotlib places them.
@@ -6827,13 +7416,17 @@ contains
     ! Histogram of x using `bins` equal-width bins over the data range.
     subroutine hist(x, bins, color, label, alpha, bin_edges, density, &
                     cumulative, histtype, weights, stacked, orientation, &
-                    log, rwidth)
+                    log, rwidth, &
+                    title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: x(:)
         integer, intent(in), optional :: bins
         character(len=*), intent(in), optional :: color, label, histtype
         character(len=*), intent(in), optional :: orientation
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         real(dp), intent(in), optional :: alpha, bin_edges(:), weights(:), rwidth
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
         logical, intent(in), optional :: density, cumulative, stacked, log
+        logical, intent(in), optional :: grid, legend, show
         integer :: nb, i, k, n, is
         real(dp) :: lo, hi, w, tot
         real(dp), allocatable :: edges(:), centers(:), counts(:), widths(:)
@@ -6846,6 +7439,8 @@ contains
         call check_unit_arg("hist", "alpha", alpha)
         call check_finite_args("hist", "bin_edges", bin_edges)
         call check_size_arg("hist", "rwidth", rwidth)
+        call check_finite_args("hist", "xlim", xlim)
+        call check_finite_args("hist", "ylim", ylim)
 
         if (present(bin_edges)) then
             if (.not. all(ieee_is_finite(bin_edges))) call contract_error("hist: bin_edges must be finite")
@@ -7010,6 +7605,8 @@ contains
                 end if
             end if
         end select
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine hist
 
     ! The bin of v, with the top edge belonging to the last bin.
@@ -7024,50 +7621,64 @@ contains
     end function bin_of
 
     ! Shade between y1 and y2 (default 0).
-    ! where selects the x range to shade. matplotlib fills each run of true
+    ! mask selects the x range to shade. matplotlib fills each run of true
     ! values as its own polygon, and so does this.
-    subroutine fill_between(x, y1, y2, color, label, alpha, where, hatch, edgecolor, &
-                            interpolate)
+    subroutine fill_between(x, y1, y2, color, label, alpha, mask, hatch, edgecolor, &
+                            interpolate, &
+                            title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: x(:), y1(:)
-        real(dp), intent(in), optional :: y2(:)
+        real(dp), intent(in), optional :: y2(:), xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label, hatch, edgecolor
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         real(dp), intent(in), optional :: alpha
-        logical, intent(in), optional :: where(:), interpolate
+        logical, intent(in), optional :: mask(:), interpolate
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_args("fill_between", "xlim", xlim)
+        call check_finite_args("fill_between", "ylim", ylim)
         call check_unit_arg("fill_between", "alpha", alpha)
 
-        call fill_core(.false., x, y1, y2, color, label, alpha, where, hatch, edgecolor, &
+        call fill_core(.false., x, y1, y2, color, label, alpha, mask, hatch, edgecolor, &
                        interpolate)
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine fill_between
 
     ! The same band, but between two curves in x, run along y. The stored
     ! series carries the independent coordinate in x and the two edges in
     ! y and y2 exactly as fill_between does; only `horiz` says which way
     ! round the limits and the polygon are read.
-    subroutine fill_betweenx(y, x1, x2, color, label, alpha, where, hatch, edgecolor, &
-                             interpolate)
+    subroutine fill_betweenx(y, x1, x2, color, label, alpha, mask, hatch, edgecolor, &
+                             interpolate, &
+                             title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: y(:), x1(:)
-        real(dp), intent(in), optional :: x2(:)
+        real(dp), intent(in), optional :: x2(:), xlim(2), ylim(2)
         character(len=*), intent(in), optional :: color, label, hatch, edgecolor
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         real(dp), intent(in), optional :: alpha
-        logical, intent(in), optional :: where(:), interpolate
+        logical, intent(in), optional :: mask(:), interpolate
+        logical, intent(in), optional :: grid, legend, show
 
         ! Arguments checked as tools/gen_arg_checks.py tables them.
+        call check_finite_args("fill_betweenx", "xlim", xlim)
+        call check_finite_args("fill_betweenx", "ylim", ylim)
         call check_unit_arg("fill_betweenx", "alpha", alpha)
 
-        call fill_core(.true., y, x1, x2, color, label, alpha, where, hatch, edgecolor, &
+        call fill_core(.true., y, x1, x2, color, label, alpha, mask, hatch, edgecolor, &
                        interpolate)
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine fill_betweenx
 
-    subroutine fill_core(horiz, x, y1, y2, color, label, alpha, where, hatch, edgecolor, &
+    subroutine fill_core(horiz, x, y1, y2, color, label, alpha, mask, hatch, edgecolor, &
                          interpolate)
         logical, intent(in) :: horiz
         real(dp), intent(in) :: x(:), y1(:)
         real(dp), intent(in), optional :: y2(:)
         character(len=*), intent(in), optional :: color, label, hatch, edgecolor
         real(dp), intent(in), optional :: alpha
-        logical, intent(in), optional :: where(:), interpolate
+        logical, intent(in), optional :: mask(:), interpolate
         integer :: n, i, j, k, m
         character(len=7) :: col
         logical :: first, interp
@@ -7076,7 +7687,7 @@ contains
         call ensure_fig()
         n = min(size(x), size(y1))
         if (n < 1) return
-        if (.not. present(where)) then
+        if (.not. present(mask)) then
             call add_fill(horiz, x(1:n), y1(1:n), y2, color, label, alpha, hatch, edgecolor)
             return
         end if
@@ -7090,13 +7701,13 @@ contains
         col = ""
         i = 1
         do while (i <= n)
-            if (.not. where(i)) then
+            if (.not. mask(i)) then
                 i = i + 1
                 cycle
             end if
             j = i
             do while (j < n)
-                if (.not. where(j + 1)) exit
+                if (.not. mask(j + 1)) exit
                 j = j + 1
             end do
             if (allocated(xr)) deallocate (xr)
@@ -7276,14 +7887,18 @@ contains
     ! matplotlib's 2xN array written as two arrays.
     subroutine errorbar(x, y, yerr, fmt, color, label, capsize, marker, &
                         xerr, yerr_lo, yerr_hi, xerr_lo, xerr_hi, &
-                        ecolor, elinewidth, lw, alpha)
+                        ecolor, elinewidth, lw, alpha, &
+                        title, xlabel, ylabel, xlim, ylim, grid, legend, savefig, show)
         real(dp), intent(in) :: x(:), y(:)
         real(dp), intent(in), optional :: yerr(:), xerr(:)
         real(dp), intent(in), optional :: yerr_lo(:), yerr_hi(:)
         real(dp), intent(in), optional :: xerr_lo(:), xerr_hi(:)
+        real(dp), intent(in), optional :: xlim(2), ylim(2)
         character(len=*), intent(in), optional :: fmt, color, label, marker
         character(len=*), intent(in), optional :: ecolor
+        character(len=*), intent(in), optional :: title, xlabel, ylabel, savefig
         real(dp), intent(in), optional :: capsize, elinewidth, lw, alpha
+        logical, intent(in), optional :: grid, legend, show
         integer :: is, n, mk, ls
         character(len=7) :: col
 
@@ -7294,6 +7909,8 @@ contains
         call check_errors_arg("errorbar", "yerr_hi", yerr_hi)
         call check_errors_arg("errorbar", "xerr_lo", xerr_lo)
         call check_errors_arg("errorbar", "xerr_hi", xerr_hi)
+        call check_finite_args("errorbar", "xlim", xlim)
+        call check_finite_args("errorbar", "ylim", ylim)
         call check_size_arg("errorbar", "capsize", capsize)
         call check_size_arg("errorbar", "elinewidth", elinewidth)
         call check_size_arg("errorbar", "lw", lw)
@@ -7301,28 +7918,31 @@ contains
 
         call ensure_fig()
         is = new_shape_series(SERIES_ERRORBAR, x, y, color, label, alpha)
-        if (is < 1) return
-        n = ax(cur_i)%series(is)%n
-        call set_arm(ax(cur_i)%series(is)%eylo, n, yerr, yerr_lo)
-        call set_arm(ax(cur_i)%series(is)%eyhi, n, yerr, yerr_hi)
-        call set_arm(ax(cur_i)%series(is)%exlo, n, xerr, xerr_lo)
-        call set_arm(ax(cur_i)%series(is)%exhi, n, xerr, xerr_hi)
+        if (is >= 1) then
+            n = ax(cur_i)%series(is)%n
+            call set_arm(ax(cur_i)%series(is)%eylo, n, yerr, yerr_lo)
+            call set_arm(ax(cur_i)%series(is)%eyhi, n, yerr, yerr_hi)
+            call set_arm(ax(cur_i)%series(is)%exlo, n, xerr, xerr_lo)
+            call set_arm(ax(cur_i)%series(is)%exhi, n, xerr, xerr_hi)
 
-        if (present(fmt)) then
-            if (len_trim(fmt) > 0) then
-                call parse_fmt(trim(fmt), col, mk, ls)
-                ax(cur_i)%series(is)%marker = mk
-                ax(cur_i)%series(is)%linestyle = ls
-                if (len_trim(col) > 0) ax(cur_i)%series(is)%color = col
+            if (present(fmt)) then
+                if (len_trim(fmt) > 0) then
+                    call parse_fmt(trim(fmt), col, mk, ls)
+                    ax(cur_i)%series(is)%marker = mk
+                    ax(cur_i)%series(is)%linestyle = ls
+                    if (len_trim(col) > 0) ax(cur_i)%series(is)%color = col
+                end if
             end if
+            if (present(marker)) ax(cur_i)%series(is)%marker = marker_from_char(marker(1:1))
+            ! width doubles as the cap half-width, in points.
+            ax(cur_i)%series(is)%width = 3.0_dp
+            if (present(capsize)) ax(cur_i)%series(is)%width = capsize
+            if (present(ecolor)) ax(cur_i)%series(is)%ecolor = resolve_color(ecolor)
+            if (present(elinewidth)) ax(cur_i)%series(is)%elw = elinewidth
+            if (present(lw)) ax(cur_i)%series(is)%linewidth = lw
         end if
-        if (present(marker)) ax(cur_i)%series(is)%marker = marker_from_char(marker(1:1))
-        ! width doubles as the cap half-width, in points.
-        ax(cur_i)%series(is)%width = 3.0_dp
-        if (present(capsize)) ax(cur_i)%series(is)%width = capsize
-        if (present(ecolor)) ax(cur_i)%series(is)%ecolor = resolve_color(ecolor)
-        if (present(elinewidth)) ax(cur_i)%series(is)%elw = elinewidth
-        if (present(lw)) ax(cur_i)%series(is)%linewidth = lw
+        call apply_plot_extras(title, xlabel, ylabel, xlim, ylim, grid, legend, &
+                               savefig, show)
     end subroutine errorbar
 
     ! One arm of the error bars: the asymmetric value if it was given, else
@@ -8172,8 +8792,11 @@ contains
     ! Immediate-mode reports: thin procedural facade over current_report.
     ! ------------------------------------------------------------------
 
-    subroutine new_report()
-        call current_report%clear()
+    subroutine new_report(title, subtitle, author, date, page_size, dpi)
+        character(len=*), intent(in), optional :: title, subtitle, author, date, page_size
+        real(dp), intent(in), optional :: dpi
+        call current_report%init(title=title, subtitle=subtitle, author=author, &
+                                 date=date, page_size=page_size, dpi=dpi)
     end subroutine new_report
 
     subroutine markdown_text(text)
